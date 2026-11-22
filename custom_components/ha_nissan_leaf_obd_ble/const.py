@@ -2,7 +2,7 @@
 
 NAME = "Nissan Leaf OBD BLE"
 DOMAIN = "ha_nissan_leaf_obd_ble"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 ISSUE_URL = "https://github.com/VKe1/ha_nissan_leaf_obd_ble/issues"
 

@@ -22,8 +22,6 @@ logger = logging.getLogger(__name__)
 class bleserial:
     """Encapsulates the ble connection and make it appear something like a UART port."""
 
-    __buffer = bytearray()
-
     def __init__(
         self,
         ble_device: BLEDevice,
@@ -45,10 +43,14 @@ class bleserial:
 
     async def _wait_for_data(self, size):
         while len(self._rx_buffer) < size:
+            if self._client is None:
+                raise BleakError("BLE client disconnected while waiting for data")
             await asyncio.sleep(0.01)
 
     async def _wait_for_line(self):
         while b"\n" not in self._rx_buffer:
+            if self._client is None:
+                raise BleakError("BLE client disconnected while waiting for a line")
             await asyncio.sleep(0.01)
 
     def reset_input_buffer(self):
@@ -102,13 +104,21 @@ class bleserial:
         logger.debug("open port, ble_device: %s", self._ble_device)
 
         self._closing = False
+        # A previous session may have left notifications buffered.  Never
+        # feed stale bytes into the ELM327 init sequence.
+        self._rx_buffer.clear()
 
         def on_disconnect(client):
-            """Handle disconnection (expected or unexpected)."""
+            """Handle disconnection (expected or unexpected).
+
+            The dongle often drops the link by itself after a poll.  That is
+            not an error as long as the next poll reconnects, so keep this at
+            INFO to avoid thousands of ERROR entries in the HA log.
+            """
             if self._closing:
-                logger.info("BleakClient disconnected (expected)")
+                logger.debug("BleakClient disconnected (expected)")
             else:
-                logger.error("BleakClient disconnected unexpectedly")
+                logger.info("BleakClient disconnected; next poll will reconnect")
             self._client = None
 
         try:
@@ -159,53 +169,69 @@ class bleserial:
             raise
 
     async def close(self):
-        """Close the port (expected disconnect)."""
+        """Close the port (expected disconnect).
+
+        Always clears the client reference, even when the link has already
+        dropped.  A failed disconnect must not leave a stale client object
+        that later looks "connected" while every write silently fails.
+        """
         async with self._close_lock:
-            if not self._client:
+            client = self._client
+            if client is None:
+                self._rx_buffer.clear()
                 return
 
             self._closing = True
-            client = self._client
 
             try:
                 logger.debug(
                     "Stopping notifications on characteristic UUID: %s",
                     self._characteristic_uuid_read,
                 )
-                with suppress(BleakError):
+                with suppress(Exception):
                     await client.stop_notify(self._characteristic_uuid_read)
                 logger.debug("Disconnecting from device")
-                await client.disconnect()
+                with suppress(Exception):
+                    await client.disconnect()
                 logger.debug("Disconnected from device")
             finally:
                 self._client = None
                 self._closing = False
+                self._rx_buffer.clear()
 
     async def write(self, data):
-        """Write bytes."""
+        """Write bytes.
+
+        Never pretend a write succeeded when the BLE client is gone.  The
+        ELM327 init sequence relies on every AT command actually reaching the
+        adapter; a silently dropped ATZ/ATSP6 leaves the dongle in whatever
+        state it was in and all later attempts fail with no useful error.
+        """
         if isinstance(data, str):
             data = data.encode()
+        if self._client is None:
+            raise BleakError("BLE client is not connected; cannot write")
         try:
-            logger.info(
+            logger.debug(
                 "Writing data to characteristic UUID: %s Data: %s",
                 self._characteristic_uuid_write,
                 data,
             )
-            if self._client is not None:
-                await self._client.write_gatt_char(
-                    self._characteristic_uuid_write, data
-                )
+            await self._client.write_gatt_char(
+                self._characteristic_uuid_write, data
+            )
             logger.debug("Data written")
         except BleakError as e:
-            logger.error("Failed to write data: %s", e)
+            logger.warning("Failed to write data: %s", e)
             raise
 
     async def read(self, size=1):
         """Read from the buffer."""
         try:
+            if self._client is None:
+                raise BleakError("BLE client is not connected; cannot read")
             logger.debug("Reading %s bytes of data", size)
-            while len(self._rx_buffer) < size:
-                await asyncio.sleep(0.01)
+            await self._wait_for_data(size)
             data = self._rx_buffer[:size]
             self._rx_buffer = self._rx_buffer[size:]
             logger.debug("Read data: %s", data)

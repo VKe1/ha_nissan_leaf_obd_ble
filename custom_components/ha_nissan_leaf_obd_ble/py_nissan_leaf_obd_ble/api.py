@@ -1,10 +1,12 @@
 """API for nissan leaf obd ble."""
 
 # import asyncio
+from contextlib import suppress
 import logging
 
 from bleak.backends.device import BLEDevice
 
+from .elm327 import OBDStatus
 from .obd import OBD
 from .profiles import get_generation_commands, VALID_GENERATIONS, DEFAULT_GENERATION
 
@@ -43,10 +45,12 @@ class NissanLeafObdBleApiClient:
             disabled_commands: set of command names to skip
             
         Returns:
-            dict of sensor readings, or None if connection fails
-            
+            dict of sensor readings (empty when the car is off but reachable)
+
         Raises:
             ValueError: if generation is not recognized
+            ConnectionError: if the adapter cannot be initialized or the link
+                drops during a poll
         """
 
         if self._ble_device is None:
@@ -72,8 +76,9 @@ class NissanLeafObdBleApiClient:
             characteristic_uuid_write=characteristic_uuid_write,
         )
 
-        if api is None:
-            return None
+        if api is None or api.status() != OBDStatus.CAR_CONNECTED:
+            _LOGGER.warning("OBD adapter did not initialize; connection failed")
+            raise ConnectionError("OBD adapter did not initialize")
 
         try:
             # Get generation-specific command table with user overrides applied
@@ -82,10 +87,15 @@ class NissanLeafObdBleApiClient:
                 extra_commands=extra_commands,
                 disabled_commands=disabled_commands,
             )
-            
+
             data = {}
             for command in commands.values():
                 response = await api.query(command, force=True)
+                # A link that dropped mid-poll leaves status NOT_CONNECTED.
+                # Returning {} here would make the coordinator think the car is
+                # simply off and silently keep showing cached values.
+                if api.status() != OBDStatus.CAR_CONNECTED:
+                    raise ConnectionError("OBD connection lost during query")
                 # the first command is the Mystery command. If this doesn't have a response, then none of the other will
                 if command.name == "unknown" and len(response.messages) == 0:
                     break
@@ -94,5 +104,8 @@ class NissanLeafObdBleApiClient:
             _LOGGER.debug("Returning data: %s", data)
             return data
         finally:
-            await api.close()
+            # Cleanup must never hide the real connection error (the BLE link
+            # may already be gone at this point).
+            with suppress(Exception):
+                await api.close()
 

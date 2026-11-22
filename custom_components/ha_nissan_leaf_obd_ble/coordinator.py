@@ -56,6 +56,7 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         self._generation: str = entry.data.get(CONF_GENERATION, GENERATION_AUTO)
         self.api = api
         self._api_address: str | None = None
+        self._consecutive_failures = 0
 
         # Persistent cache — populated from storage before the first poll so
         # sensors immediately reflect the last known values after a restart.
@@ -149,6 +150,23 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         """Return the configured extra-slow polling interval in seconds."""
         return self._xs_poll
 
+    def _record_failure(self) -> None:
+        """Track failed polls, forgetting the API client after repeated ones.
+
+        The API client holds the BLEDevice object.  After several failures
+        that object can be stale, so drop it and let the next poll re-resolve
+        the adapter from Home Assistant's Bluetooth scanner.
+        """
+        self._consecutive_failures += 1
+        if self._consecutive_failures == 3:
+            _LOGGER.warning(
+                "OBD adapter %s failed 3 polls in a row; forcing a fresh "
+                "BLE connection on the next attempt",
+                self._address,
+            )
+            self.api = None
+            self._api_address = None
+
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
@@ -187,8 +205,10 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         """Fetch fresh data from the OBD adapter.
 
         Returns the merged cache (persisted + live) so sensors always display
-        a value.  New data from the car updates and re-saves the cache; if the
-        device is unreachable the previous values are returned unchanged.
+        a value.  New data from the car updates and re-saves the cache.  When
+        the adapter is out of range the previous values are returned; when a
+        connection or poll fails, UpdateFailed is raised so HA marks the
+        entities unavailable instead of silently showing stale values.
         """
         available = bluetooth.async_address_present(
             self.hass, self._address, connectable=True
@@ -235,15 +255,22 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
             )
         except TimeoutError as err:
             self.update_interval = timedelta(seconds=self._slow_poll)
+            self._record_failure()
             raise UpdateFailed(
                 f"BLE fetch timed out after {self._fetch_timeout}s"
             ) from err
         except Exception as err:  # noqa: BLE001
             self.update_interval = timedelta(seconds=self._slow_poll)
+            self._record_failure()
             raise UpdateFailed(f"Unable to fetch OBD data: {err}") from err
 
         if new_data is None:
+            self._record_failure()
             raise UpdateFailed("OBD adapter returned no data (connection failed)")
+
+        # A successful init/query cycle means the link is healthy, even if the
+        # car itself is off and returned no sensor values.
+        self._consecutive_failures = 0
 
         if not new_data:
             # Car is in range but turned off — keep slow polling

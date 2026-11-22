@@ -31,6 +31,7 @@
 ########################################################################
 
 import asyncio
+from contextlib import suppress
 import logging
 import re
 import time
@@ -117,95 +118,103 @@ class ELM327:
         )
 
         # ------------- open port -------------
+        if self.__port is None:
+            logger.error("error: attempting to open a null port!")
+            return self
+
         try:
-            if not self.__port:
-                logger.error("error: attempting to open a null port!")
-            else:
-                logger.debug("looks like the __port is all good: %s", self.__port)
-
-            logger.debug("attempt to open the port: %s", self.__port)
-
-            if self.__port is not None:
-                await self.__port.open()
-
+            await self.__port.open()
         except Exception as e:
             logger.warning(
-                "An error occurred: %s %s",
-                ("auto" if protocol is None else protocol, e),
+                "An error occurred while opening the BLE port: %s: %s",
+                protocol,
+                e,
             )
+            self.__status = OBDStatus.NOT_CONNECTED
             return self
 
-        # If we start with the IC in the low power state we need to wake it up
-        if start_low_power:
-            await self.__write(b" ")
-            await asyncio.sleep(1)
+        # An interrupted CAN monitor read can leave the ELM in monitor mode,
+        # where ATZ/ATSP6 are ignored, and some dongles drop into low power.
+        # _initialize() explicitly wakes the chip and resets it.  Retry once:
+        # a GATT hiccup during the first sequence used to poison every later
+        # poll until the dongle was physically power-cycled.
+        for attempt in (1, 2):
+            if await self._initialize(check_voltage, start_low_power):
+                return self
+            logger.warning(
+                "ELM327 initialization failed (attempt %d/2); resetting adapter",
+                attempt,
+            )
+            self.__status = OBDStatus.NOT_CONNECTED
+            if self.__port is not None:
+                self.__port.reset_input_buffer()
 
-        # ---------------------------- ATZ (reset) ----------------------------
+        logger.error("ELM327 initialization failed; adapter needs a fresh connection")
+        await self.close()
+        return self
+
+    async def _initialize(self, check_voltage: bool, start_low_power: bool) -> bool:
+        """Run the ELM327 init sequence; return True if the adapter answered."""
+        if self.__port is None:
+            return False
+
+        # A single character wakes a sleeping ELM and also stops monitor mode.
         try:
-            await self.__send(b"ATZ", delay=1)  # wait 1 second for ELM to initialize
-            # return data can be junk, so don't bother checking
+            await self.__port.write(b" ")
+            await asyncio.sleep(0.5 if start_low_power else 0.2)
+            self.__port.reset_input_buffer()
         except Exception as e:
-            await self.__error(e)
-            return self
+            logger.debug("Could not send ELM327 wake-up byte: %s", e)
+            return False
 
-        # -------------------------- ATE0 (echo OFF) --------------------------
-        r = await self.__send(b"ATE0")
-        if not self.__isok(r, expectEcho=True):
-            await self.__error("ATE0 did not return 'OK'")
-            return self
+        try:
+            # ATZ returns garbage on some clones, so don't check its answer.
+            await self.__send(b"ATZ", delay=1)
 
-        # ------------------------ ATSP6 (set protocol 6) ---------------------
-        r = await self.__send(b"ATSP6")
-        if not self.__isok(r):
-            await self.__error("ATSP6 did not return 'OK'")
-            return self
+            if not self.__isok(await self.__send(b"ATE0"), expectEcho=True):
+                logger.debug("ATE0 did not return 'OK'")
+                return False
+            if not self.__isok(await self.__send(b"ATSP6")):
+                logger.debug("ATSP6 did not return 'OK'")
+                return False
+            if not self.__isok(await self.__send(b"ATH1")):
+                logger.debug("ATH1 did not return 'OK', or echoing is still ON")
+                return False
+            if not self.__isok(await self.__send(b"ATL0")):
+                logger.debug("ATL0 did not return 'OK'")
+                return False
+            if not self.__isok(await self.__send(b"ATS0")):
+                logger.debug("ATS0 did not return 'OK'")
+                return False
+            if not self.__isok(await self.__send(b"ATCAF0")):
+                logger.debug("ATCAF0 did not return 'OK'")
+                return False
+        except Exception as e:
+            logger.debug("ELM327 init command failed: %s", e)
+            return False
 
-        # ------------------------- ATH1 (headers ON) -------------------------
-        r = await self.__send(b"ATH1")
-        if not self.__isok(r):
-            await self.__error("ATH1 did not return 'OK', or echoing is still ON")
-            return self
-
-        # ------------------------ ATL0 (linefeeds OFF) -----------------------
-        r = await self.__send(b"ATL0")
-        if not self.__isok(r):
-            await self.__error("ATL0 did not return 'OK'")
-            return self
-
-        # ------------------------ ATS0 (printing spaces OFF)------------------
-        r = await self.__send(b"ATS0")
-        if not self.__isok(r):
-            await self.__error("ATS0 did not return 'OK'")
-            return self
-
-        # ----------------- ATCAF0 (CAN automatic formatting OFF)--------------
-        r = await self.__send(b"ATCAF0")
-        if not self.__isok(r):
-            await self.__error("ATCAF0 did not return 'OK'")
-            return self
-
-        # by now, we've successfuly communicated with the ELM, but not the car
         self.__status = OBDStatus.ELM_CONNECTED
 
-        # -------------------------- AT RV (read volt) ------------------------
         if check_voltage:
-            r = await self.__send(b"AT RV")
+            try:
+                r = await self.__send(b"AT RV")
+            except Exception as e:
+                logger.debug("AT RV failed: %s", e)
+                return False
             if not r or len(r) != 1 or r[0] == "":
-                await self.__error("No answer from 'AT RV'")
-                return self
+                logger.debug("No answer from 'AT RV'")
+                return False
             try:
                 if float(r[0].lower().replace("v", "")) < 6:
                     logger.error("OBD2 socket disconnected")
-                    return self
+                    return False
             except ValueError:
-                await self.__error("Incorrect response from 'AT RV'")
-                return self
-            # by now, we've successfuly connected to the OBD socket
+                logger.debug("Incorrect response from 'AT RV'")
+                return False
             self.__status = OBDStatus.OBD_CONNECTED
 
-        # try to communicate with the car, and load the correct protocol parser
         self.__status = OBDStatus.CAR_CONNECTED
-        return self
+        return True
 
     def __isok(self, lines, expectEcho=False):
         if not lines:
@@ -290,16 +299,34 @@ class ELM327:
 
         return lines
 
-    async def close(self):
-        """Reset the device, and sets all attributes to unconnected states."""
-
+    async def _drop_connection(self) -> None:
+        """Forget a broken BLE link and close it without raising."""
+        port = self.__port
         self.__status = OBDStatus.NOT_CONNECTED
+        self.__port = None
+        if port is not None:
+            with suppress(Exception):
+                await port.close()
 
-        if self.__port is not None:
-            logger.info("closing port")
-            await self.__write(b"ATZ")
-            await self.__port.close()
-            self.__port = None
+    async def close(self):
+        """Reset the device, and set all attributes to unconnected states.
+
+        The write that sends ATZ can itself lose the link and clear __port.
+        Always close the original port object and always clear the reference,
+        otherwise a stale client can make later polls look connected while
+        every command fails.
+        """
+        port = self.__port
+        self.__status = OBDStatus.NOT_CONNECTED
+        if port is None:
+            return
+
+        try:
+            logger.debug("Resetting ELM327 before closing port")
+            with suppress(Exception):
+                await self.__write(b"ATZ")
+        finally:
+            await self._drop_connection()
 
     async def send_and_parse(self, cmd) -> list[Message] | None:
         """Send OBDCommands.
@@ -340,18 +367,23 @@ class ELM327:
         if self.__low_power:
             await self.normal_power()
 
-        # Set receive address filter to only see this CAN ID.
-        await self.__send(b"AT CRA " + can_id.upper().encode())
+        monitor_started = False
+        try:
+            # Set receive address filter to only see this CAN ID.
+            await self.__send(b"AT CRA " + can_id.upper().encode())
 
-        # Start monitor mode and wait until at least one frame is seen or timeout elapses.
-        await self.__write(b"AT MA")
-        lines = await self.__read_with_timeout(timeout, stop_on_first_hex_line=True)
-
-        # Any character returns the adapter to command mode; empty command sends only CR.
-        await self.__send(b"")
-        # Restore automatic reception so subsequent ECU queries are not filtered to this CAN ID.
-        await self.__send(b"AT AR")
-        return lines
+            # Start monitor mode and wait until a frame is seen or timeout elapses.
+            await self.__write(b"AT MA")
+            monitor_started = True
+            return await self.__read_with_timeout(
+                timeout, stop_on_first_hex_line=True
+            )
+        finally:
+            # A timeout, a disconnect or a cancelled refresh must never leave
+            # the ELM in monitor mode: later AT commands would be ignored and
+            # every subsequent poll would fail until the dongle was reset.
+            if monitor_started:
+                await self._exit_monitor_mode()
 
     async def read_can_monitor(self, timeout: float = 2.0) -> list[str]:
         """Passively read all monitor-mode CAN frames visible on the bus."""
@@ -362,11 +394,25 @@ class ELM327:
         if self.__low_power:
             await self.normal_power()
 
-        await self.__write(b"AT MA")
-        lines = await self.__read_with_timeout(timeout, stop_on_first_hex_line=False)
-        await self.__send(b"")
-        await self.__send(b"AT AR")
-        return lines
+        monitor_started = False
+        try:
+            await self.__write(b"AT MA")
+            monitor_started = True
+            return await self.__read_with_timeout(
+                timeout, stop_on_first_hex_line=False
+            )
+        finally:
+            if monitor_started:
+                await self._exit_monitor_mode()
+
+    async def _exit_monitor_mode(self) -> None:
+        """Leave CAN monitor mode and restore automatic reception, best effort."""
+        # Any character returns the ELM to command mode; an empty command sends
+        # just CR.  These are cleanup calls, so never mask the original error.
+        with suppress(Exception):
+            await self.__send(b"")
+        with suppress(Exception):
+            await self.__send(b"AT AR")
 
     async def __send(self, cmd, delay=None, end_marker=ELM_PROMPT):
         """Unprotected send() function.
@@ -395,21 +441,18 @@ class ELM327:
 
     async def __write(self, cmd):
         """Low-level function to write a string to the port."""
+        if self.__port is None:
+            raise ConnectionError("OBD BLE port is not connected")
 
-        if self.__port:
-            cmd += b"\r"  # terminate with carriage return in accordance with ELM327 and STN11XX specifications
-            logger.debug("write: " + repr(cmd))
-            try:
-                self.__port.reset_input_buffer()  # dump everything in the input buffer
-                await self.__port.write(cmd)  # turn the string into bytes and write
-            except Exception as e:
-                logger.critical("Device disconnected while writing: %s", e)
-                self.__status = OBDStatus.NOT_CONNECTED
-                await self.__port.close()
-                self.__port = None
-                return
-        else:
-            logger.info("cannot perform __write() when unconnected")
+        cmd += b"\r"  # ELM327 / STN11XX commands end with carriage return
+        logger.debug("write: " + repr(cmd))
+        try:
+            self.__port.reset_input_buffer()  # dump everything in the input buffer
+            await self.__port.write(cmd)
+        except Exception as e:
+            logger.warning("OBD BLE connection lost while writing: %s", e)
+            await self._drop_connection()
+            raise ConnectionError("OBD BLE connection lost while writing") from e
 
     async def __read(self, end_marker=ELM_PROMPT):
         """Low-level read function.
@@ -418,9 +461,8 @@ class ELM327:
         default, the prompt character) is seen
         returns a list of [/r/n] delimited strings
         """
-        if not self.__port:
-            logger.info("cannot perform __read() when unconnected")
-            return []
+        if self.__port is None:
+            raise ConnectionError("OBD BLE port is not connected")
 
         buffer = bytearray()
 
@@ -428,12 +470,10 @@ class ELM327:
             # retrieve as much data as possible
             try:
                 data = await self.__port.read(self.__port.in_waiting or 1)
-            except Exception:
-                self.__status = OBDStatus.NOT_CONNECTED
-                await self.__port.close()
-                self.__port = None
-                logger.critical("Device disconnected while reading")
-                return []
+            except Exception as e:
+                logger.warning("OBD BLE connection lost while reading: %s", e)
+                await self._drop_connection()
+                raise ConnectionError("OBD BLE connection lost while reading") from e
 
             # if nothing was received
             if not data:
@@ -470,9 +510,8 @@ class ELM327:
         stop_on_first_hex_line: bool = True,
     ) -> list[str]:
         """Read until timeout or, optionally, the first hexadecimal data line arrives."""
-        if not self.__port:
-            logger.info("cannot perform __read_with_timeout() when unconnected")
-            return []
+        if self.__port is None:
+            raise ConnectionError("OBD BLE port is not connected")
 
         buffer = bytearray()
         deadline = time.monotonic() + timeout
@@ -489,12 +528,10 @@ class ELM327:
                 )
             except TimeoutError:
                 break
-            except Exception:
-                self.__status = OBDStatus.NOT_CONNECTED
-                await self.__port.close()
-                self.__port = None
-                logger.critical("Device disconnected while reading")
-                return []
+            except Exception as e:
+                logger.warning("OBD BLE connection lost while reading: %s", e)
+                await self._drop_connection()
+                raise ConnectionError("OBD BLE connection lost while reading") from e
 
             if not data:
                 break
