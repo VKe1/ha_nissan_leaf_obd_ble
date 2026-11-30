@@ -71,6 +71,10 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         # timeout and then raising UpdateFailed.
         self._inflight_poll: asyncio.Task | None = None
         self._poll_cancelled_by_unavailable = False
+        # Set by the API client once the ELM327 link is actually up.  A
+        # 90 s timeout before this point means the adapter never became
+        # reachable, not that an OBD query failed.
+        self._poll_link_connected = False
 
         # Seeded from HA's advertisement history and updated by the Bluetooth
         # callback in __init__.py.  None means there is no history at all; in
@@ -373,6 +377,8 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
 
     def _on_link_status(self, status: str) -> None:
         """Receive 'connected'/'fetching' updates from the API client."""
+        if status in ("connected", "fetching"):
+            self._poll_link_connected = True
         self._set_status(status, source=self.status_attributes.get("source"))
 
     async def async_refresh_reappeared(self) -> None:
@@ -552,6 +558,7 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
             self._api_address = ble_device.address
 
         self._poll_cancelled_by_unavailable = False
+        self._poll_link_connected = False
         poll_task = asyncio.create_task(
             self.api.async_get_data(
                 options=self._options,
@@ -575,7 +582,13 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
                 )
             except TimeoutError as err:
                 message = f"BLE fetch timed out after {self._fetch_timeout}s"
-                if self._is_unreachable_error(err):
+                # bleak_retry_connector can keep retrying a dongle that is
+                # waking up until our own timeout cancels it.  In that case
+                # the original BleakError is no longer in the exception
+                # chain, but the API client never reported "connected".
+                # Treat that as absence instead of an OBD error.  A timeout
+                # after the link was up is still a genuine failure.
+                if not self._poll_link_connected or self._is_unreachable_error(err):
                     return self._keep_cache_after_unreachable(message, source, age)
                 self.update_interval = timedelta(seconds=self._slow_poll)
                 self._record_failure()
