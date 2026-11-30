@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import logging
 import time
 from datetime import datetime, timedelta
@@ -20,6 +21,7 @@ from .const import (
     CONF_GENERATION,
     CONF_NOMINAL_AH,
     CONF_STALE_ADVERTISEMENT_SECONDS,
+    DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_FAST_POLL,
     DEFAULT_FETCH_TIMEOUT,
     DEFAULT_NOMINAL_AH,
@@ -72,9 +74,11 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         self._inflight_poll: asyncio.Task | None = None
         self._poll_cancelled_by_unavailable = False
         # Set by the API client once the ELM327 link is actually up.  A
-        # 90 s timeout before this point means the adapter never became
-        # reachable, not that an OBD query failed.
+        # timeout before this point means the adapter never became reachable,
+        # not that an OBD query failed.  The event also restarts the timeout
+        # clock so queries get their own full budget (see _async_update_data).
         self._poll_link_connected = False
+        self._poll_link_event: asyncio.Event | None = None
 
         # Seeded from HA's advertisement history and updated by the Bluetooth
         # callback in __init__.py.  None means there is no history at all; in
@@ -151,6 +155,11 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         )
         self._fetch_timeout = max(
             1.0, float(value.get("fetch_timeout", DEFAULT_FETCH_TIMEOUT))
+        )
+        # Separate budget for merely getting the dongle connected.  It can be
+        # overridden in the config entry options without a UI change.
+        self._connect_timeout = max(
+            1.0, float(value.get("connect_timeout", DEFAULT_CONNECT_TIMEOUT))
         )
         # A sleeping IOS-Vlink cannot be woken by a BLE connection.  After
         # this many seconds without a fresh advertisement we keep the cache
@@ -379,6 +388,8 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         """Receive 'connected'/'fetching' updates from the API client."""
         if status in ("connected", "fetching"):
             self._poll_link_connected = True
+            if self._poll_link_event is not None:
+                self._poll_link_event.set()
         self._set_status(status, source=self.status_attributes.get("source"))
 
     async def async_refresh_reappeared(self) -> None:
@@ -559,6 +570,9 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
 
         self._poll_cancelled_by_unavailable = False
         self._poll_link_connected = False
+        link_event = asyncio.Event()
+        self._poll_link_event = link_event
+        poll_started = time.monotonic()
         poll_task = asyncio.create_task(
             self.api.async_get_data(
                 options=self._options,
@@ -566,12 +580,41 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
                 extra_commands=self._generation_extra_commands or None,
             )
         )
+        link_waiter = asyncio.create_task(link_event.wait())
         self._inflight_poll = poll_task
         try:
             try:
-                new_data = await asyncio.wait_for(
-                    poll_task, timeout=self._fetch_timeout
+                # Phase 1: getting the BLE/ELM327 link up.  A waking dongle
+                # can spend a minute retrying before it connects; that time
+                # must not be subtracted from the OBD query budget below.
+                done, _ = await asyncio.wait(
+                    (poll_task, link_waiter),
+                    timeout=self._connect_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
+                if poll_task in done:
+                    # Finished without ever reporting "connected" (e.g. an
+                    # init failure).  propagate the result or exception.
+                    new_data = poll_task.result()
+                elif link_waiter in done:
+                    # Phase 2: the API reported "connected".  Start a fresh
+                    # timeout for the queries instead of using the leftovers
+                    # from the (potentially very slow) connection phase.
+                    _LOGGER.debug(
+                        "OBD link established after %.1fs; allowing another "
+                        "%.1fs for queries (source=%s)",
+                        time.monotonic() - poll_started,
+                        self._fetch_timeout,
+                        source,
+                    )
+                    new_data = await asyncio.wait_for(
+                        poll_task, timeout=self._fetch_timeout
+                    )
+                else:
+                    raise TimeoutError(
+                        f"BLE connection timed out after {self._connect_timeout}s "
+                        "before the OBD link was established"
+                    )
             except asyncio.CancelledError:
                 if not self._poll_cancelled_by_unavailable:
                     raise
@@ -581,7 +624,10 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
                     "Adapter went out of range during the poll", source, age
                 )
             except TimeoutError as err:
-                message = f"BLE fetch timed out after {self._fetch_timeout}s"
+                message = (
+                    str(err)
+                    or f"BLE fetch timed out after {self._fetch_timeout}s"
+                )
                 # bleak_retry_connector can keep retrying a dongle that is
                 # waking up until our own timeout cancels it.  In that case
                 # the original BleakError is no longer in the exception
@@ -620,7 +666,18 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
                 )
                 raise UpdateFailed(f"Unable to fetch OBD data: {err}") from err
         finally:
+            # asyncio.wait() does not cancel its waiters; clean up both tasks
+            # explicitly so no BLE work survives a timed-out poll.
+            if not link_waiter.done():
+                link_waiter.cancel()
+                with suppress(asyncio.CancelledError):
+                    await link_waiter
+            if not poll_task.done():
+                poll_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await poll_task
             self._inflight_poll = None
+            self._poll_link_event = None
             self._poll_cancelled_by_unavailable = False
 
         if new_data is None:

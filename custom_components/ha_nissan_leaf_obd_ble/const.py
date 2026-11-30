@@ -2,7 +2,7 @@
 
 NAME = "Nissan Leaf OBD BLE"
 DOMAIN = "ha_nissan_leaf_obd_ble"
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 
 ISSUE_URL = "https://github.com/VKe1/ha_nissan_leaf_obd_ble/issues"
 
@@ -67,6 +67,12 @@ DEFAULT_FAST_POLL = 300
 DEFAULT_SLOW_POLL = 1800
 DEFAULT_XS_POLL = 3600
 DEFAULT_FETCH_TIMEOUT = 90
+
+# Budget for establishing the BLE/ELM327 link, before any OBD queries start.
+# A waking Vgate iCar Pro can spend over a minute retrying its connection;
+# that time must not eat into the query timeout below.  Once the API reports
+# "connected", a fresh DEFAULT_FETCH_TIMEOUT applies to the queries.
+DEFAULT_CONNECT_TIMEOUT = 120
 
 # Time (seconds) without a real BLE advertisement after which the adapter is
 # considered asleep.  An awake IOS-Vlink advertises roughly every 300 s, so a
