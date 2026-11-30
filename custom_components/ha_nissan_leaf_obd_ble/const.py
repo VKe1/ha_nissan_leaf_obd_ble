@@ -2,7 +2,7 @@
 
 NAME = "Nissan Leaf OBD BLE"
 DOMAIN = "ha_nissan_leaf_obd_ble"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 ISSUE_URL = "https://github.com/VKe1/ha_nissan_leaf_obd_ble/issues"
 
@@ -14,6 +14,7 @@ CONF_SERVICE_UUID = "service_uuid"
 CONF_CHARACTERISTIC_UUID_READ = "characteristic_uuid_read"
 CONF_CHARACTERISTIC_UUID_WRITE = "characteristic_uuid_write"
 CONF_NOMINAL_AH = "nominal_ah"
+CONF_STALE_ADVERTISEMENT_SECONDS = "stale_advertisement_seconds"
 
 # Default BLE UUIDs (LeLink2 / OBDBLE dongle)
 DEFAULT_SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb"
@@ -66,6 +67,15 @@ DEFAULT_FAST_POLL = 300
 DEFAULT_SLOW_POLL = 1800
 DEFAULT_XS_POLL = 3600
 DEFAULT_FETCH_TIMEOUT = 90
+
+# Time (seconds) without a real BLE advertisement after which the adapter is
+# considered asleep.  An awake IOS-Vlink advertises roughly every 300 s, so a
+# single missed slot already means it has most likely gone to sleep.  A 3600 s
+# threshold left a long window where a sleeping dongle was still treated as
+# reachable and a manual poll raised UpdateFailed after a 90 s BLE timeout.
+# 900 s (three advertising intervals) is conservative but short enough to
+# avoid that; the user can change it in the Configure dialog.
+DEFAULT_STALE_ADVERTISEMENT_SECONDS = 900
 
 # Hard floor for user-configured poll intervals.  Anything shorter wakes the
 # OBD bus far more often than the car's data changes, and only serves to wear

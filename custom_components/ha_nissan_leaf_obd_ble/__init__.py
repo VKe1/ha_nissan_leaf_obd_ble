@@ -66,6 +66,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator = NissanLeafCoordinator(hass, entry, api)
 
+    # Seed the sleep detector from HA's own advertisement history.  Without
+    # this, a HA restart while the dongle is asleep would have no callback
+    # timestamp yet and the first poll could try (and fail) to connect.
+    # BluetoothServiceInfoBleak.time uses the same monotonic clock as our
+    # callback; None is left in place when there is no history at all.
+    last_info = async_last_service_info(
+        hass, address.upper(), connectable=False
+    ) or async_last_service_info(hass, address.upper(), connectable=True)
+    if last_info is not None:
+        coordinator.last_advertisement = last_info.time
+
     # Load persisted sensor data BEFORE the first refresh so sensors
     # immediately show their last known values (even if the car is away).
     await coordinator.async_load_persistent_data()
@@ -114,7 +125,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ) -> None:
         nonlocal last_adv_refresh, adapter_unavailable
         now = time.monotonic()
-        reappeared = adapter_unavailable
+        # Update the "last seen" timestamp for EVERY advertisement, including
+        # the ones swallowed by the throttle.  The coordinator uses it to
+        # avoid connecting to a dongle that has gone to sleep.  If it was
+        # waiting for a new advertisement, this one forces an immediate poll.
+        pending = coordinator.note_advertisement(now)
+        reappeared = adapter_unavailable or pending
         if not reappeared and now - last_adv_refresh < coordinator.slow_poll:
             return
         adapter_unavailable = False
@@ -127,7 +143,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.debug(
                 "OBD adapter %s detected (%s) — scheduling refresh", address, change
             )
-        hass.async_create_task(coordinator.async_request_refresh())
+        if reappeared:
+            hass.async_create_task(coordinator.async_refresh_reappeared())
+        else:
+            hass.async_create_task(coordinator.async_request_refresh())
 
     @callback
     def _on_adapter_unavailable(
@@ -144,16 +163,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if adapter_unavailable:
             return
         adapter_unavailable = True
+        # Stop an in-flight BLE connection attempt instead of letting it hang
+        # until the fetch timeout and then raise UpdateFailed.
+        coordinator.async_cancel_inflight_poll()
         coordinator.update_interval = timedelta(seconds=coordinator.xs_poll)
+        coordinator.async_set_waiting_for_advertisement()
         _LOGGER.debug(
             "OBD adapter %s unavailable; next advertisement will refresh", address
         )
 
+    # connectable=False matches ALL advertisements (HA only filters out
+    # non-connectable ones when the matcher defaults to True).  Bermuda and
+    # HA's own Bluetooth history see these passive advertisements too, so
+    # listening to them keeps our sleep detection in sync with reality.
     entry.async_on_unload(
         bluetooth.async_register_callback(
             hass,
             _on_adapter_detected,
-            {"address": address},
+            {"address": address, "connectable": False},
             bluetooth.BluetoothScanningMode.ACTIVE,
         )
     )
@@ -163,7 +190,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass,
             _on_adapter_unavailable,
             address,
-            connectable=True,
+            connectable=False,
         )
     )
 

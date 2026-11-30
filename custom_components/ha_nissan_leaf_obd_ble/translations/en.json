@@ -53,6 +53,7 @@
           "fast_poll": "Fast polling interval (s)",
           "slow_poll": "Slow polling interval (s)",
           "xs_poll": "Extra-slow polling interval (s)",
+          "stale_advertisement_seconds": "Sleep detection threshold (s)",
           "service_uuid": "BLE service UUID",
           "characteristic_uuid_read": "BLE read characteristic UUID",
           "characteristic_uuid_write": "BLE write characteristic UUID"
@@ -62,6 +63,7 @@
           "fast_poll": "How often to poll while the car is responding (ignition on). Each poll clicks the car's relays, so 300 s is plenty for trip statistics. Minimum 60 s.",
           "slow_poll": "How often to poll while the car is in range but not responding. Also the minimum spacing between advertisement-triggered refreshes while parked, so the relays are not clicked for every advertisement. Minimum 60 s.",
           "xs_poll": "How often to check for the adapter while it is out of BLE range. No connection is attempted; this is only a fallback timer. The first advertisement after the car returns always triggers an immediate poll. Minimum 60 s.",
+          "stale_advertisement_seconds": "If no BLE advertisement has been received for this long, the adapter is considered asleep: cached values are returned without opening a connection and no error is raised. An awake IOS-Vlink advertises about every 300 s, so the default is 900 s (three intervals). Minimum 60 s.",
           "service_uuid": "GATT service UUID for the OBD adapter.",
           "characteristic_uuid_read": "GATT characteristic UUID for receiving data.",
           "characteristic_uuid_write": "GATT characteristic UUID for sending commands."

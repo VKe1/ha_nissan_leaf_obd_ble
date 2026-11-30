@@ -37,6 +37,7 @@ import re
 import time
 
 from bleak.backends.device import BLEDevice
+from bleak_retry_connector import clear_cache
 
 from .bleserial import bleserial
 from .protocols.protocol import Message
@@ -79,10 +80,15 @@ class ELM327:
         """Initialise."""
         self.__status = OBDStatus.NOT_CONNECTED
         self.__low_power = False
+        self._gatt_cache_stale = False
         self.timeout = timeout
         svc = service_uuid or self.SERVICE_UUID
         read_char = characteristic_uuid_read or self.CHARACTERISTIC_UUID_READ
         write_char = characteristic_uuid_write or self.CHARACTERISTIC_UUID_WRITE
+        self.__ble_device = ble_device
+        self.__service_uuid = svc
+        self.__read_char = read_char
+        self.__write_char = write_char
         self.__port: bleserial | None = bleserial(
             ble_device,
             svc,
@@ -117,37 +123,81 @@ class ELM327:
             ("auto" if protocol is None else protocol,),
         )
 
-        # ------------- open port -------------
+        # An interrupted CAN monitor read can leave the ELM in monitor mode or
+        # low power.  Retry on a genuinely fresh BLE session: reusing the same
+        # GATT client after a failed init (or a failed connect/start_notify)
+        # let some clones keep answering AT commands with stale text for hours.
+        # The first open() is inside the loop on purpose: a failed link must
+        # get the same fresh-session retries as a failed init sequence.
         if self.__port is None:
-            logger.error("error: attempting to open a null port!")
-            return self
-
-        try:
-            await self.__port.open()
-        except Exception as e:
-            logger.warning(
-                "An error occurred while opening the BLE port: %s: %s",
-                protocol,
-                e,
+            self.__port = bleserial(
+                self.__ble_device,
+                self.__service_uuid,
+                self.__read_char,
+                self.__write_char,
             )
-            self.__status = OBDStatus.NOT_CONNECTED
-            return self
 
-        # An interrupted CAN monitor read can leave the ELM in monitor mode,
-        # where ATZ/ATSP6 are ignored, and some dongles drop into low power.
-        # _initialize() explicitly wakes the chip and resets it.  Retry once:
-        # a GATT hiccup during the first sequence used to poison every later
-        # poll until the dongle was physically power-cycled.
-        for attempt in (1, 2):
+        for attempt in (1, 2, 3):
+            if attempt > 1:
+                old_port = self.__port
+                self.__port = None
+                if old_port is not None:
+                    with suppress(Exception):
+                        await old_port.close()
+
+                if self._gatt_cache_stale:
+                    # BlueZ can keep a dead GATT table for this address after
+                    # the dongle reboots.  Drop it so the next connection
+                    # discovers the characteristics again.
+                    logger.warning("Clearing stale BLE GATT cache before reconnect")
+                    with suppress(Exception):
+                        await clear_cache(self.__ble_device.address)
+                    self._gatt_cache_stale = False
+                    await asyncio.sleep(1.0)
+
+                await asyncio.sleep(1.0 if attempt == 2 else 2.0)
+                self.__port = bleserial(
+                    self.__ble_device,
+                    self.__service_uuid,
+                    self.__read_char,
+                    self.__write_char,
+                )
+
+            try:
+                await self.__port.open()
+            except Exception as e:
+                # A GATT error during start_notify usually means BlueZ kept a
+                # descriptor table from the previous (dead) session.  Clear it
+                # before the next attempt instead of failing the whole poll.
+                if any(
+                    token in str(e).lower()
+                    for token in (
+                        "gatt",
+                        "characteristic",
+                        "descriptor",
+                        "not found",
+                        "unlikely error",
+                    )
+                ):
+                    self._gatt_cache_stale = True
+                logger.warning(
+                    "An error occurred while opening the BLE port: %s: %s "
+                    "(attempt %d/3)",
+                    protocol,
+                    e,
+                    attempt,
+                )
+                self.__status = OBDStatus.NOT_CONNECTED
+                self.__port = None
+                continue
+
             if await self._initialize(check_voltage, start_low_power):
                 return self
             logger.warning(
-                "ELM327 initialization failed (attempt %d/2); resetting adapter",
+                "ELM327 initialization failed (attempt %d/3); reconnecting adapter",
                 attempt,
             )
             self.__status = OBDStatus.NOT_CONNECTED
-            if self.__port is not None:
-                self.__port.reset_input_buffer()
 
         logger.error("ELM327 initialization failed; adapter needs a fresh connection")
         await self.close()
@@ -158,37 +208,36 @@ class ELM327:
         if self.__port is None:
             return False
 
-        # A single character wakes a sleeping ELM and also stops monitor mode.
+        # A real CR (an empty command) wakes a sleeping ELM and also exits CAN
+        # monitor mode.  A bare space was not enough on some IOS-Vlink clones
+        # after a dropped link, which left the chip ignoring ATZ/ATSP6.
         try:
-            await self.__port.write(b" ")
-            await asyncio.sleep(0.5 if start_low_power else 0.2)
+            await self.__write(b"")
+            await asyncio.sleep(0.15)
+            with suppress(Exception):
+                await asyncio.wait_for(self.__send(b"AT AR"), timeout=1.5)
+            await asyncio.sleep(0.5 if start_low_power else 0.3)
             self.__port.reset_input_buffer()
         except Exception as e:
-            logger.debug("Could not send ELM327 wake-up byte: %s", e)
+            logger.debug("Could not wake ELM327: %s", e)
             return False
 
         try:
-            # ATZ returns garbage on some clones, so don't check its answer.
-            await self.__send(b"ATZ", delay=1)
+            # ATZ returns a startup banner (and sometimes garbage) on clones.
+            # Read it to let the chip finish booting, but don't require "OK".
+            self.__port.reset_input_buffer()
+            await self.__send(b"ATZ", delay=1.5)
+            self.__port.reset_input_buffer()
 
-            if not self.__isok(await self.__send(b"ATE0"), expectEcho=True):
-                logger.debug("ATE0 did not return 'OK'")
-                return False
-            if not self.__isok(await self.__send(b"ATSP6")):
-                logger.debug("ATSP6 did not return 'OK'")
-                return False
-            if not self.__isok(await self.__send(b"ATH1")):
-                logger.debug("ATH1 did not return 'OK', or echoing is still ON")
-                return False
-            if not self.__isok(await self.__send(b"ATL0")):
-                logger.debug("ATL0 did not return 'OK'")
-                return False
-            if not self.__isok(await self.__send(b"ATS0")):
-                logger.debug("ATS0 did not return 'OK'")
-                return False
-            if not self.__isok(await self.__send(b"ATCAF0")):
-                logger.debug("ATCAF0 did not return 'OK'")
-                return False
+            # Echo can stay ON after ATE0 on these dongles.  Accepting an "OK"
+            # anywhere in the reply (instead of only a single "OK" line) is
+            # essential: otherwise ATSP6 and every later command fail forever.
+            for cmd in (b"ATE0", b"ATSP6", b"ATH1", b"ATL0", b"ATS0", b"ATCAF0"):
+                lines = await self.__send(cmd)
+                logger.debug("ELM init %s -> %s", cmd.decode(), lines)
+                if not self.__isok(lines, expectEcho=True):
+                    logger.debug("%s did not return 'OK'", cmd.decode())
+                    return False
         except Exception as e:
             logger.debug("ELM327 init command failed: %s", e)
             return False
@@ -198,14 +247,23 @@ class ELM327:
         if check_voltage:
             try:
                 r = await self.__send(b"AT RV")
+                logger.debug("AT RV -> %s", r)
             except Exception as e:
                 logger.debug("AT RV failed: %s", e)
                 return False
-            if not r or len(r) != 1 or r[0] == "":
+            if not r:
                 logger.debug("No answer from 'AT RV'")
                 return False
+            # With echo still ON the reply is ["AT RV", "12.9V"], so take the
+            # last line that actually contains a number.
+            voltage_line = next(
+                (line for line in reversed(r) if re.search(r"\d", line)), None
+            )
+            if voltage_line is None:
+                logger.debug("No numeric answer from 'AT RV'")
+                return False
             try:
-                if float(r[0].lower().replace("v", "")) < 6:
+                if float(voltage_line.lower().replace("v", "")) < 6:
                     logger.error("OBD2 socket disconnected")
                     return False
             except ValueError:
@@ -299,9 +357,10 @@ class ELM327:
 
         return lines
 
-    async def _drop_connection(self) -> None:
+    async def _drop_connection(self, port=None) -> None:
         """Forget a broken BLE link and close it without raising."""
-        port = self.__port
+        if port is None:
+            port = self.__port
         self.__status = OBDStatus.NOT_CONNECTED
         self.__port = None
         if port is not None:
@@ -323,10 +382,13 @@ class ELM327:
 
         try:
             logger.debug("Resetting ELM327 before closing port")
+            # Let the dongle finish its reset banner before disconnecting.
+            # Cutting the link mid-banner left clones half-reset and every
+            # later init failed until a physical power cycle.
             with suppress(Exception):
-                await self.__write(b"ATZ")
+                await asyncio.wait_for(self.__send(b"ATZ", delay=0.5), timeout=2.0)
         finally:
-            await self._drop_connection()
+            await self._drop_connection(port)
 
     async def send_and_parse(self, cmd) -> list[Message] | None:
         """Send OBDCommands.
@@ -451,6 +513,10 @@ class ELM327:
             await self.__port.write(cmd)
         except Exception as e:
             logger.warning("OBD BLE connection lost while writing: %s", e)
+            if "not found" in str(e).lower() or "characteristic" in str(e).lower():
+                # "Characteristic ... was not found!" means BlueZ served a
+                # stale service cache; the retry must clear it first.
+                self._gatt_cache_stale = True
             await self._drop_connection()
             raise ConnectionError("OBD BLE connection lost while writing") from e
 

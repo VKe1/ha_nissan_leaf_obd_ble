@@ -205,7 +205,11 @@ def rpm(messages):
     """Decode Motor RPM messages."""
     d = messages[0].data  # only operate on a single message
     v = struct.unpack("!h", d[3:5])[0]
-    # todo: fix this parser
+    # The ECU returns 0x3FFF (16383) when there is no valid motor speed,
+    # e.g. with the car parked/ignition off.  Report that as a stopped motor
+    # instead of an implausible 16383 RPM reading.
+    if v == 0x3FFF:
+        v = 0
     return {"rpm": v}
 
 

@@ -37,4 +37,4 @@ class NissanLeafObdBleRefreshButton(NissanLeafObdBleEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         """Trigger an immediate update."""
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_refresh_manual()

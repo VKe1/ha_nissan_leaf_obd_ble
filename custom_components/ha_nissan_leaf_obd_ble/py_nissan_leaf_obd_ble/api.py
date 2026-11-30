@@ -1,6 +1,7 @@
 """API for nissan leaf obd ble."""
 
 # import asyncio
+from collections.abc import Callable
 from contextlib import suppress
 import logging
 
@@ -19,9 +20,11 @@ class NissanLeafObdBleApiClient:
     def __init__(
         self,
         ble_device: BLEDevice,
+        status_callback: Callable[[str], None] | None = None,
     ) -> None:
         """Initialise."""
         self._ble_device = ble_device
+        self._status_callback = status_callback
 
     async def async_get_data(
         self,
@@ -80,6 +83,12 @@ class NissanLeafObdBleApiClient:
             _LOGGER.warning("OBD adapter did not initialize; connection failed")
             raise ConnectionError("OBD adapter did not initialize")
 
+        # The coordinator exposes these as diagnostic sensor states.  A
+        # failing callback must never break the actual OBD poll.
+        if self._status_callback is not None:
+            with suppress(Exception):
+                self._status_callback("connected")
+
         try:
             # Get generation-specific command table with user overrides applied
             commands = get_generation_commands(
@@ -87,6 +96,10 @@ class NissanLeafObdBleApiClient:
                 extra_commands=extra_commands,
                 disabled_commands=disabled_commands,
             )
+
+            if self._status_callback is not None:
+                with suppress(Exception):
+                    self._status_callback("fetching")
 
             data = {}
             for command in commands.values():

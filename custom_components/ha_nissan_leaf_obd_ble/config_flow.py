@@ -13,7 +13,8 @@ Setup wizard steps
 
 Options flow (post-setup "Configure" button)
 --------------------------------------------
-Allows adjusting polling intervals, BLE UUIDs, and the generation after setup.
+Allows adjusting polling intervals, the sleep-detection threshold, BLE UUIDs,
+and the generation after setup.
 Changing generation reloads the integration so the correct sensor set is
 created.
 """
@@ -48,12 +49,14 @@ from .const import (
     CONF_GENERATION,
     CONF_NOMINAL_AH,
     CONF_SERVICE_UUID,
+    CONF_STALE_ADVERTISEMENT_SECONDS,
     DEFAULT_CHARACTERISTIC_UUID_READ,
     DEFAULT_CHARACTERISTIC_UUID_WRITE,
     DEFAULT_FAST_POLL,
     DEFAULT_NOMINAL_AH,
     DEFAULT_SERVICE_UUID,
     DEFAULT_SLOW_POLL,
+    DEFAULT_STALE_ADVERTISEMENT_SECONDS,
     DEFAULT_XS_POLL,
     DOMAIN,
     GENERATION_AUTO,
@@ -252,6 +255,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "fast_poll": DEFAULT_FAST_POLL,
                 "slow_poll": DEFAULT_SLOW_POLL,
                 "xs_poll": DEFAULT_XS_POLL,
+                CONF_STALE_ADVERTISEMENT_SECONDS: (
+                    DEFAULT_STALE_ADVERTISEMENT_SECONDS
+                ),
             },
         )
 
@@ -308,6 +314,13 @@ class NissanLeafOptionsFlowHandler(config_entries.OptionsFlow):
                     vol.Required(
                         "xs_poll",
                         default=self._options.get("xs_poll", DEFAULT_XS_POLL),
+                    ): vol.All(int, vol.Range(min=MIN_POLL_INTERVAL)),
+                    vol.Required(
+                        CONF_STALE_ADVERTISEMENT_SECONDS,
+                        default=self._options.get(
+                            CONF_STALE_ADVERTISEMENT_SECONDS,
+                            DEFAULT_STALE_ADVERTISEMENT_SECONDS,
+                        ),
                     ): vol.All(int, vol.Range(min=MIN_POLL_INTERVAL)),
                     vol.Optional(
                         CONF_SERVICE_UUID,

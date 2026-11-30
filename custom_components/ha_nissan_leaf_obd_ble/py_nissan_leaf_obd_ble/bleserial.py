@@ -129,6 +129,10 @@ class bleserial:
                 self._ble_device.name or "Unknown Device",
                 disconnected_callback=on_disconnect,
                 max_attempts=3,  # Will retry up to 3 times with backoff
+                # A cached GATT table can be stale after the dongle reboots:
+                # writes then fail with "Characteristic ... was not found!".
+                # Fresh discovery costs a fraction of a second and prevents it.
+                use_services_cache=False,
             )
 
             logger.debug("Connected to ble_device: %s", self._ble_device)

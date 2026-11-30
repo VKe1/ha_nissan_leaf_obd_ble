@@ -19,7 +19,7 @@ It is maintained by [@VKe1](https://github.com/VKe1).
 | ZE0/AZE0 battery decoder | ZE1 offsets (incorrect) | **Correct ZE0 byte offsets** |
 | Sensor list | Fixed (all sensors always created) | **Trimmed to generation-supported set** |
 | Data persistence | Lost on HA restart | **Persisted to HA storage** |
-| IOS-Vlink BLE adapter | Not recognised | **Supported (`IOS-Vlink` local name)** |
+| Vgate iCar Pro BLE adapter | Not recognised | **Supported (`IOS-Vlink` local name)** |
 | Manual refresh | — | **Diagnostic "Refresh" button** |
 | Startup with car away | Entities unavailable | **Cached values used immediately** |
 | Reconnect behaviour | Repeated polling while away | **Advertisement-triggered refresh, throttled** |
@@ -32,8 +32,8 @@ It is maintained by [@VKe1](https://github.com/VKe1).
 | Item | Notes |
 |---|---|
 | LeLink2 ELM327 BLE OBD-II adapter | Primary tested hardware |
-| IOS-Vlink ELM327 BLE OBD-II adapter | Supported (advertises as `IOS-Vlink`) |
-| Any ELM327 BLE OBD-II adapter advertising as `OBDBLE` | Should work; UUIDs configurable |
+| Vgate iCar Pro Bluetooth 4.0 (BLE) | Supported; advertises as `IOS-Vlink` |
+| Any ELM327 BLE OBD-II adapter advertising as `OBDBLE` | Should work; UUIDs configurable. The Vgate iCar Pro advertises as `IOS-Vlink`, not `OBDBLE` |
 | ESPHome Bluetooth Proxy (e.g. GL-iNet GL-S10) | Recommended for garage setups |
 
 ## Supported vehicles
