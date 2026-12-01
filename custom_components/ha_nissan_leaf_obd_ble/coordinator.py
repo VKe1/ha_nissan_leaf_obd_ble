@@ -24,6 +24,7 @@ from .const import (
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_FAST_POLL,
     DEFAULT_FETCH_TIMEOUT,
+    DEFAULT_MANUAL_CONNECT_TIMEOUT,
     DEFAULT_NOMINAL_AH,
     DEFAULT_SLOW_POLL,
     DEFAULT_STALE_ADVERTISEMENT_SECONDS,
@@ -100,6 +101,12 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
             "next_poll_in_s": None,
             "update_interval_s": DEFAULT_FAST_POLL,
             "stale_advertisement_seconds": DEFAULT_STALE_ADVERTISEMENT_SECONDS,
+            # BLE signal diagnostics.  A weak RSSI (-85 dBm or worse) makes
+            # connections slow and intermittent even though HA still reports
+            # the adapter as present.
+            "adapter_name": None,
+            "adapter_rssi": None,
+            "adapter_source": None,
         }
 
         # Persistent cache — populated from storage before the first poll so
@@ -160,6 +167,17 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         # overridden in the config entry options without a UI change.
         self._connect_timeout = max(
             1.0, float(value.get("connect_timeout", DEFAULT_CONNECT_TIMEOUT))
+        )
+        # A manual refresh gets its own, shorter budget because it must not
+        # hang the UI for the full scheduled-poll timeout when the adapter is
+        # not currently connectable.
+        self._manual_connect_timeout = max(
+            5.0,
+            float(
+                value.get(
+                    "manual_connect_timeout", DEFAULT_MANUAL_CONNECT_TIMEOUT
+                )
+            ),
         )
         # A sleeping IOS-Vlink cannot be woken by a BLE connection.  After
         # this many seconds without a fresh advertisement we keep the cache
@@ -237,9 +255,17 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
             self._api_address = None
 
     async def async_refresh_manual(self) -> None:
-        """Request a refresh from the refresh button and tag it for DEBUG logs."""
+        """Request a refresh from the refresh button and tag it for DEBUG logs.
+
+        A manual refresh is an explicit user action, so it must be able to try
+        the adapter even after a timeout parked the coordinator on
+        ``waiting_for_advertisement``.  Scheduled polls still honour the sleep
+        detection; the reachability check below still prevents a pointless BLE
+        attempt when the dongle really is out of range.
+        """
         self._manual_refresh = True
         self._refresh_source = "manual"
+        self._waiting_for_advertisement = False
         self._set_status("polling", source="manual")
         await self.async_request_refresh()
 
@@ -270,6 +296,51 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         ):
             self.last_advertisement = info.time
         return self.advertisement_age
+
+    def _signal_diagnostics(self) -> dict[str, Any]:
+        """Return name/RSSI/source from the latest raw advertisement.
+
+        HA's ``BLEDevice`` does not populate ``rssi``, so reading it from the
+        device object always yields None.  The
+        ``BluetoothServiceInfoBleak`` record is the authoritative source, and
+        it also covers passive advertisements that are not connectable right
+        now.
+        """
+        info = async_last_service_info(
+            self.hass, self._address.upper(), connectable=False
+        )
+        if info is None:
+            info = async_last_service_info(
+                self.hass, self._address.upper(), connectable=True
+            )
+        if info is None:
+            return {
+                "adapter_name": self.status_attributes.get("adapter_name"),
+                "adapter_rssi": None,
+                "adapter_source": None,
+            }
+
+        advertisement = info.advertisement
+        rssi = getattr(info, "rssi", None)
+        if rssi is None:
+            rssi = getattr(advertisement, "rssi", None)
+        name = getattr(info, "name", None) or getattr(
+            advertisement, "local_name", None
+        )
+        # BlueZ substitutes the MAC address as the device name when no local
+        # name is present.  Treat that as "no name" so the previous IOS-Vlink
+        # label is not replaced by the address between scan responses.
+        if name is not None and name.upper() == getattr(
+            info, "address", self._address
+        ).upper():
+            name = None
+        return {
+            # Keep the last meaningful name instead of blanking it when a
+            # scan response (which carries the local name) is missed.
+            "adapter_name": name or self.status_attributes.get("adapter_name"),
+            "adapter_rssi": rssi,
+            "adapter_source": getattr(info, "source", None),
+        }
 
     def note_advertisement(self, now: float | None = None) -> bool:
         """Record a fresh advertisement; return True if a poll was pending.
@@ -399,9 +470,10 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         await self.async_request_refresh()
 
     def async_set_waiting_for_advertisement(self) -> None:
-        """Mark that no BLE attempt will be made until a new advertisement."""
-        # note_advertisement() clears this on the next real packet; while it
-        # is set, even a manual refresh uses the cache instead of connecting.
+        """Mark that scheduled polls wait until a new advertisement."""
+        # note_advertisement() clears this on the next real packet.  A manual
+        # refresh also clears it, so the user can retry without waiting for a
+        # timer/ advertisement callback that may never arrive.
         self._waiting_for_advertisement = True
         self._set_status(
             "waiting_for_advertisement",
@@ -452,8 +524,11 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         a value.  New data from the car updates and re-saves the cache.  When
         the adapter is out of range, or has gone to sleep (no fresh BLE
         advertisement), the previous values are returned without touching
-        BLE.  Only a genuine connection/poll failure raises UpdateFailed so HA
-        marks the entities unavailable instead of silently showing stale values.
+        BLE.  A manual refresh overrides the sleep wait once, because the user
+        may know the adapter is reachable even when HA has not seen a new
+        advertisement.  Only a genuine connection/poll failure raises
+        UpdateFailed so HA marks the entities unavailable instead of silently
+        showing stale values.
         """
         manual = self._manual_refresh
         self._manual_refresh = False
@@ -461,17 +536,27 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         self._refresh_source = None
 
         age = self.refresh_advertisement_timestamp()
+        # Refresh the signal diagnostics on every poll, including the cache
+        # paths below, so the status sensor always reports the RSSI of the
+        # last real advertisement rather than a stale BLEDevice field.
+        signal = self._signal_diagnostics()
         self._set_status(
             "polling",
             source=source,
             last_advertisement_age_s=None if age is None else round(age, 1),
             last_error=None,
+            **signal,
         )
 
-        if age is not None and age > self._stale_advertisement_seconds:
+        if (
+            age is not None
+            and age > self._stale_advertisement_seconds
+            and not manual
+        ):
             # HA can still call the dongle "connectable" from its history, but
             # a sleeping IOS-Vlink cannot be woken by a BLE connection.  Keep
             # the cache quietly and wait for the next real advertisement.
+            # A manual refresh bypasses this check once.
             self._waiting_for_advertisement = True
             self.update_interval = timedelta(seconds=self._xs_poll)
             _LOGGER.debug(
@@ -495,11 +580,12 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
             )
             return dict(self._cache_data)
 
-        if self._waiting_for_advertisement:
+        if self._waiting_for_advertisement and not manual:
             # A previous poll (or the Bluetooth unavailable callback) decided
             # to wait, and note_advertisement() has not seen a new packet
             # since.  A sleeping IOS-Vlink cannot be woken by a BLE
-            # connection, so even a manual refresh just returns the cache.
+            # connection, so scheduled polls just return the cache.  A manual
+            # refresh has already cleared this flag and is allowed to try.
             _LOGGER.debug(
                 "OBD adapter %s still waiting for a new advertisement; using "
                 "%d cached values, no BLE connection attempted (source=%s)",
@@ -513,7 +599,21 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
             self.hass, self._address, connectable=True
         )
 
-        if not available:
+        # A manual refresh is an explicit user request, so it must never be
+        # answered with a silent cache hit.  When HA has no connectable scan
+        # result right now, the attempt still goes ahead using the device from
+        # HA's non-connectable history; the budget is shorter than a scheduled
+        # poll's so the button cannot hang for two minutes.
+        forced_manual = manual and not available
+        if forced_manual:
+            _LOGGER.debug(
+                "OBD adapter %s not currently connectable; manual refresh will "
+                "still attempt a BLE connection (budget %.0fs)",
+                self._address,
+                self._manual_connect_timeout,
+            )
+
+        if not available and not forced_manual:
             self._waiting_for_advertisement = True
             _LOGGER.debug(
                 "OBD adapter %s not in range; using %d cached values, no BLE "
@@ -539,26 +639,62 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, self._address.upper(), connectable=True
         )
+        if ble_device is None and manual:
+            # HA keeps recently seen devices in its non-connectable history.
+            # For a manual attempt that is enough to start a connection.
+            ble_device = bluetooth.async_ble_device_from_address(
+                self.hass, self._address.upper(), connectable=False
+            )
         if ble_device is None:
             self._waiting_for_advertisement = True
             _LOGGER.debug(
-                "OBD adapter %s has no connectable BLE device; using %d cached "
-                "values, no BLE connection attempted (source=%s, next retry in %ds)",
+                "OBD adapter %s has no BLE device in HA history; using %d "
+                "cached values, no BLE connection attempted (source=%s, next "
+                "retry in %ds)",
                 self._address,
                 len(self._cache_data),
                 source,
                 self._slow_poll,
             )
             self.update_interval = timedelta(seconds=self._slow_poll)
-            self._set_status(
-                "unavailable",
-                source=source,
-                last_advertisement_age_s=None if age is None else round(age, 1),
-                cached_values=len(self._cache_data),
-                next_poll_in_s=self._slow_poll,
-                update_interval_s=self._slow_poll,
-            )
+            status_attributes: dict[str, Any] = {
+                "source": source,
+                "last_advertisement_age_s": (
+                    None if age is None else round(age, 1)
+                ),
+                "cached_values": len(self._cache_data),
+                "next_poll_in_s": self._slow_poll,
+                "update_interval_s": self._slow_poll,
+            }
+            if manual:
+                # Do not let a manual press look like a successful poll just
+                # because there is nothing to connect to yet.
+                status_attributes["last_error"] = (
+                    "Adapter is not known to HA Bluetooth; no BLE device to "
+                    "connect to"
+                )
+            self._set_status("unavailable", **status_attributes)
             return dict(self._cache_data)
+
+        details = getattr(ble_device, "details", None)
+        adapter_source = signal["adapter_source"] or (
+            details.get("source") if isinstance(details, dict) else None
+        )
+        rssi = signal["adapter_rssi"]
+        adapter_name = signal["adapter_name"] or ble_device.name
+        if adapter_name and adapter_name.upper() == self._address.upper():
+            adapter_name = None
+        _LOGGER.debug(
+            "Using BLE device %s: name=%s rssi=%s source=%s details=%s "
+            "(advertisement age %s, poll source=%s)",
+            self._address,
+            adapter_name,
+            rssi,
+            adapter_source,
+            details,
+            "unknown" if age is None else f"{age:.0f}s",
+            source,
+        )
 
         # Compare by address rather than object identity: HA may hand out a new
         # BLEDevice instance for the same adapter after rediscovery.
@@ -573,6 +709,11 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
         link_event = asyncio.Event()
         self._poll_link_event = link_event
         poll_started = time.monotonic()
+        connect_timeout = (
+            self._manual_connect_timeout
+            if forced_manual
+            else self._connect_timeout
+        )
         poll_task = asyncio.create_task(
             self.api.async_get_data(
                 options=self._options,
@@ -589,7 +730,7 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
                 # must not be subtracted from the OBD query budget below.
                 done, _ = await asyncio.wait(
                     (poll_task, link_waiter),
-                    timeout=self._connect_timeout,
+                    timeout=connect_timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if poll_task in done:
@@ -612,7 +753,7 @@ class NissanLeafCoordinator(DataUpdateCoordinator):
                     )
                 else:
                     raise TimeoutError(
-                        f"BLE connection timed out after {self._connect_timeout}s "
+                        f"BLE connection timed out after {connect_timeout:.0f}s "
                         "before the OBD link was established"
                     )
             except asyncio.CancelledError:

@@ -138,6 +138,7 @@ class ELM327:
             )
 
         for attempt in (1, 2, 3):
+            fresh_services = False
             if attempt > 1:
                 old_port = self.__port
                 self.__port = None
@@ -145,7 +146,8 @@ class ELM327:
                     with suppress(Exception):
                         await old_port.close()
 
-                if self._gatt_cache_stale:
+                fresh_services = self._gatt_cache_stale
+                if fresh_services:
                     # BlueZ can keep a dead GATT table for this address after
                     # the dongle reboots.  Drop it so the next connection
                     # discovers the characteristics again.
@@ -161,6 +163,7 @@ class ELM327:
                     self.__service_uuid,
                     self.__read_char,
                     self.__write_char,
+                    use_services_cache=not fresh_services,
                 )
 
             try:

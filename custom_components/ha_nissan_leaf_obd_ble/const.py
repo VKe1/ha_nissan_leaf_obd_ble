@@ -2,7 +2,7 @@
 
 NAME = "Nissan Leaf OBD BLE"
 DOMAIN = "ha_nissan_leaf_obd_ble"
-VERSION = "1.2.4"
+VERSION = "1.2.7"
 
 ISSUE_URL = "https://github.com/VKe1/ha_nissan_leaf_obd_ble/issues"
 
@@ -73,6 +73,13 @@ DEFAULT_FETCH_TIMEOUT = 90
 # that time must not eat into the query timeout below.  Once the API reports
 # "connected", a fresh DEFAULT_FETCH_TIMEOUT applies to the queries.
 DEFAULT_CONNECT_TIMEOUT = 120
+
+# A manual refresh must always try the adapter, even when HA currently has no
+# connectable scan result (the device can still be in its non-connectable
+# history).  Since nobody is waiting for a scheduled poll, the attempt gets a
+# shorter budget: the button either refreshes or reports the failure quickly
+# instead of hanging for the full DEFAULT_CONNECT_TIMEOUT.
+DEFAULT_MANUAL_CONNECT_TIMEOUT = 30
 
 # Time (seconds) without a real BLE advertisement after which the adapter is
 # considered asleep.  An awake IOS-Vlink advertises roughly every 300 s, so a

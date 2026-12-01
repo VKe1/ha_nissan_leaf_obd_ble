@@ -16,6 +16,11 @@ from bleak_retry_connector import (
     establish_connection,
 )
 
+try:
+    from bleak_retry_connector import close_stale_connections
+except ImportError:  # older bleak-retry-connector
+    close_stale_connections = None
+
 logger = logging.getLogger(__name__)
 
 
@@ -28,18 +33,24 @@ class bleserial:
         service_uuid,
         characteristic_uuid_read,
         characteristic_uuid_write,
+        use_services_cache: bool = True,
     ) -> None:
         """Initialise."""
         self._ble_device: BLEDevice = ble_device
         self._service_uuid = service_uuid
         self._characteristic_uuid_read = characteristic_uuid_read
         self._characteristic_uuid_write = characteristic_uuid_write
+        self._use_services_cache = use_services_cache
         self._client: BleakClient | None = None
         self._rx_buffer = bytearray()
         self._timeout = None
         self._closing = False
         self._close_lock = asyncio.Lock()
         self._write_timeout = None
+        # True while establish_connection() is still retrying.  A disconnect
+        # during that phase is just a failed attempt, not an established poll
+        # session that dropped.
+        self._connecting = False
 
     async def _wait_for_data(self, size):
         while len(self._rx_buffer) < size:
@@ -101,7 +112,14 @@ class bleserial:
     async def open(self):
         """Open the port."""
 
-        logger.debug("open port, ble_device: %s", self._ble_device)
+        # RSSI is not read here: HA's BLEDevice never carries it (it is always
+        # None).  The coordinator logs the real value from the latest raw
+        # advertisement instead.
+        logger.debug(
+            "open port, ble_device: %s (details=%s)",
+            self._ble_device,
+            getattr(self._ble_device, "details", None),
+        )
 
         self._closing = False
         # A previous session may have left notifications buffered.  Never
@@ -112,27 +130,52 @@ class bleserial:
             """Handle disconnection (expected or unexpected).
 
             The dongle often drops the link by itself after a poll.  That is
-            not an error as long as the next poll reconnects, so keep this at
-            INFO to avoid thousands of ERROR entries in the HA log.
+            not an error as long as the next poll reconnects.  Disconnects
+            during establish_connection()'s own retry loop are routine, so
+            they stay at DEBUG; an established session that drops is logged
+            at INFO.
             """
             if self._closing:
                 logger.debug("BleakClient disconnected (expected)")
+            elif self._connecting:
+                # establish_connection() tries several times; a failed attempt
+                # drops the link immediately.  Logging every one at INFO made
+                # a weak signal look like dozens of broken sessions.
+                logger.debug("BLE connection attempt dropped; retrying")
             else:
                 logger.info("BleakClient disconnected; next poll will reconnect")
             self._client = None
 
+        # BlueZ can keep a half-open connection for the address after the
+        # dongle has already dropped it.  bleak_retry_connector then reuses
+        # that dead link and every connect attempt disconnects immediately.
+        # Clear it once before opening a fresh session.  This is a no-op on
+        # platforms where it is not supported.
+        if close_stale_connections is not None:
+            try:
+                await close_stale_connections(self._ble_device)
+            except Exception as e:  # noqa: BLE001
+                logger.debug("Could not clear stale BLE connections: %s", e)
+
         try:
-            logger.debug("Connecting to ble_device: %s %s", self._ble_device, self._ble_device.name)
+            logger.debug("Connecting to ble_device: %s", self._ble_device)
+            self._connecting = True
             self._client = await establish_connection(
                 BleakClientWithServiceCache,  # Use BleakClientWithServiceCache for service caching
                 self._ble_device,
-                self._ble_device.name or "Unknown Device",
+                # The advertisement may not carry the local name (for example
+                # when the scan response is lost at the edge of range), so
+                # fall back to a stable label instead of "Unknown Device".
+                self._ble_device.name or "IOS-Vlink",
                 disconnected_callback=on_disconnect,
                 max_attempts=3,  # Will retry up to 3 times with backoff
-                # A cached GATT table can be stale after the dongle reboots:
-                # writes then fail with "Characteristic ... was not found!".
-                # Fresh discovery costs a fraction of a second and prevents it.
-                use_services_cache=False,
+                # Use the cached GATT table on normal attempts.  Forcing a
+                # fresh discovery on every poll made the IOS-Vlink connect
+                # take tens of seconds on some BlueZ/proxy setups, and sometimes
+                # fail until the retry loop ran out.  A genuinely stale cache
+                # is cleared explicitly by ELM327 after a GATT "characteristic
+                # not found" error; the following retry then rediscovers.
+                use_services_cache=self._use_services_cache,
             )
 
             logger.debug("Connected to ble_device: %s", self._ble_device)
@@ -171,6 +214,9 @@ class bleserial:
             logger.error("Failed to connect or start notifications: %s", e)
             self._closing = False
             raise
+
+        finally:
+            self._connecting = False
 
     async def close(self):
         """Close the port (expected disconnect).
